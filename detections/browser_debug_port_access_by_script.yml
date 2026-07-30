@@ -1,0 +1,96 @@
+# Rule 3 of 6 — correlation.md Detection Opportunity #2
+#
+# Catches the client half of the attack: the process that actually talks to the
+# DevTools listener and pulls the cookies out. In the 2025-03-01 incident this is
+# the 14:33:00 event.
+#
+# HONEST LIMITATION, stated up front: this rule enumerates destination ports, and
+# the port is attacker-controlled. It cannot be made complete. It is worth deploying
+# because attackers overwhelmingly leave the default in place, but it must be treated
+# as a bonus catch layered on top of browser_remote_debugging_launch.yml, which keys
+# on the invariant flag name and is the rule that actually holds the line.
+
+title: Non-Browser Process Connecting To Browser Remote Debugging Port
+id: f6f80148-6ae3-4e21-8f1d-c7f8ae2f4ac3
+status: experimental
+description: >
+    Detects a process that is not a browser making a loopback connection to a port commonly
+    used by the Chromium DevTools Protocol. A scripting interpreter or transfer utility
+    connecting to a browser debug listener is the act of harvesting live session cookies from
+    the running browser, rather than reading them from the encrypted on-disk store. Because
+    the listener requires no authentication, any process running in the user's context can do
+    this without elevation.
+references:
+    - https://attack.mitre.org/techniques/T1185/
+    - https://attack.mitre.org/techniques/T1539/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.credential-access
+    - attack.t1539
+    - attack.collection
+    - attack.t1185
+logsource:
+    category: network_connection
+    product: windows
+detection:
+    selection:
+        Initiated: true
+        DestinationIp:
+            - '127.0.0.1'
+            - '::1'
+        # 9222 is the Chromium default. 9223-9228 are what parallel instances land on.
+        # 9229 is the Node.js inspector default and is included only because Electron
+        # and Chromium tooling overlap there - it is also the noisiest of the set.
+        DestinationPort:
+            - 9222
+            - 9223
+            - 9224
+            - 9225
+            - 9226
+            - 9227
+            - 9228
+            - 9229
+    # Browsers connect to their own debug ports as part of normal multi-process
+    # operation, so excluding them is what leaves the interesting client behind.
+    filter_main_browser:
+        Image|endswith:
+            - '\chrome.exe'
+            - '\msedge.exe'
+            - '\brave.exe'
+            - '\opera.exe'
+            - '\vivaldi.exe'
+            - '\chromium.exe'
+    condition: selection and not filter_main_browser
+fields:
+    - Image
+    - CommandLine
+    - ParentImage
+    - User
+    - DestinationPort
+    - ProcessId
+falsepositives:
+    - >
+        Node.js development is the largest source of noise here, particularly on port 9229 -
+        any developer running 'node --inspect' plus a debugger client will hit this. Mitigation -
+        drop 9229 from the port list if the estate has working developers on it; the Chromium
+        cookie-theft tradecraft this rule targets lands on 9222 far more often.
+    - >
+        Browser automation frameworks (Puppeteer, Playwright, Selenium) connect to the debug
+        port from node.exe or python.exe by design, which is indistinguishable from the attack
+        at the network-event level. Mitigation - allowlist by full binary path and service
+        account, and correlate with the launch event rather than suppressing.
+    - >
+        Endpoint security and browser-inspection agents occasionally probe local debug ports.
+        Mitigation - allowlist by the agent's signed install path, not its process name.
+    - >
+        Performance profilers and Lighthouse/web-vitals tooling drive Chromium over the same
+        interface.
+level: medium
+# Level justification against references/severity-guide.md:
+#   Impact if true positive - high, identical to rule #1: live session material.
+#   Precision - genuinely low. Developer tooling produces this exact event shape, and the
+#   port list is both incomplete and attacker-controlled.
+# The guide's rule for high impact + low precision is 'medium', so medium it is. Raising
+# this to high because the underlying attack is serious would be exactly the severity
+# inflation the guide warns against - the signal that deserves the page is rule #1.

@@ -1,0 +1,16 @@
+# Generated report documents — deliberately not tracked.
+#
+# Both carry CONFIDENTIAL classification markings on every page and this is a
+# public repository. They are also build outputs: build_ir_report.py and
+# build_exec_deck.py are tracked here, so either document can be regenerated
+# from source with `py build_ir_report.py` / `py build_exec_deck.py`.
+#
+# If this repo is ever made private, remove these two lines and commit the
+# documents alongside the scripts.
+Incident-Response-Report-*.docx
+Security-Incident-Briefing-*.pptx
+
+# Local build/scratch artefacts
+__pycache__/
+*.pyc
+~$*

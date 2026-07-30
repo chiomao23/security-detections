@@ -1,0 +1,107 @@
+# PRIORITY 1 of 6 — correlation.md Detection Opportunity #1
+#
+# This is the cheapest, highest-value rule in the set. It catches the pivot that
+# makes the whole intrusion possible, at the moment it happens, before any cookie
+# leaves the host.
+#
+# Design note on why this matches the FLAG and not the PORT:
+# 9222 is only the documented default. An attacker passing --remote-debugging-port=41337
+# achieves exactly the same result, so a rule keyed to the number 9222 is evaded by
+# typing a different number. The flag name is the invariant.
+
+title: Chromium Browser Started With Remote Debugging Enabled
+id: 2014caa2-b097-4af9-b73c-06639c0421e5
+status: experimental
+description: >
+    Detects a Chromium-based browser launched with a remote debugging flag, which exposes an
+    unauthenticated DevTools Protocol interface on the host. Any local process that can reach
+    that interface is able to read live session cookies and drive the authenticated browser
+    session. This bypasses at-rest cookie encryption entirely - DPAPI never comes into play,
+    because the browser itself hands decrypted session material to any client that asks.
+    Matches on the flag name rather than the port value, since the port is arbitrary.
+references:
+    - https://attack.mitre.org/techniques/T1185/
+    - https://attack.mitre.org/techniques/T1539/
+    - https://chromedevtools.github.io/devtools-protocol/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.credential-access
+    - attack.t1539
+    - attack.collection
+    - attack.t1185
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    # Chromium family. OriginalFileName is included alongside Image because it survives
+    # the attacker simply renaming the binary, which Image|endswith does not.
+    selection_browser:
+        - Image|endswith:
+            - '\chrome.exe'
+            - '\msedge.exe'
+            - '\brave.exe'
+            - '\opera.exe'
+            - '\vivaldi.exe'
+            - '\chromium.exe'
+        - OriginalFileName:
+            - 'chrome.exe'
+            - 'msedge.exe'
+            - 'brave.exe'
+            - 'opera.exe'
+            - 'vivaldi.exe'
+    selection_flag:
+        CommandLine|contains:
+            - '--remote-debugging-port'
+            - '--remote-debugging-pipe'
+            - '--remote-debugging-address'
+    # OPTIONAL, deployment-specific. Removing this block makes the rule stricter.
+    # Deliberately NOT enabled by default: ParentImage is trivially spoofable and
+    # node.exe is a plausible attacker parent, so filtering on it hands over an
+    # easy bypass. Enable only if developer-host volume is genuinely unmanageable,
+    # and prefer the path-based allowlist described in falsepositives instead.
+    #
+    # filter_optional_automation:
+    #     ParentImage|endswith:
+    #         - '\node.exe'
+    #         - '\chromedriver.exe'
+    condition: selection_browser and selection_flag
+fields:
+    - CommandLine
+    - ParentImage
+    - ParentCommandLine
+    - User
+    - ProcessId
+    - IntegrityLevel
+falsepositives:
+    - >
+        Browser automation frameworks legitimately pass these flags - Puppeteer, Playwright,
+        Selenium/ChromeDriver, Cypress. Expect sustained volume on developer, QA and CI/CD
+        hosts. Mitigation - allowlist by the full path of the automation-owned browser binary
+        and by known CI service accounts, not by process or parent name, since names are the
+        easiest thing to spoof.
+    - >
+        IDE browser-debug launch configurations, notably VS Code 'Debug - Open Link' and the
+        JetBrains JavaScript debugger, start the browser with a debug port on demand.
+    - >
+        Note the asymmetry between the two flags - --remote-debugging-pipe communicates over
+        inherited file descriptors rather than a TCP listener, so it is not reachable from off
+        the host and is the variant legitimate automation prefers. --remote-debugging-port
+        opens an actual listener and is the higher-fidelity malicious indicator. If false
+        positive volume must be cut, drop the pipe match and keep the port match rather than
+        weakening the rule elsewhere.
+    - >
+        Some Electron applications expose a debug port when launched with a diagnostic switch.
+        These usually appear under their own binary name rather than a browser name, so they
+        are mostly excluded by selection_browser already.
+level: high
+# Level justification against references/severity-guide.md:
+#   Impact if true positive - high. Live session material for every site the user is signed
+#   into, MFA already satisfied, no elevation needed.
+#   Precision - high on a standard interactive user workstation, where this flag has no
+#   legitimate cause. Precision drops sharply on developer/QA/CI hosts.
+# Therefore: 'high' as written for a general user fleet. If deployed across a
+# developer-heavy estate WITHOUT the path allowlist above, honest precision is closer to
+# 'medium' and the level should be lowered rather than left inflated - an alert that fires
+# constantly on dev boxes trains analysts to ignore it, which is the failure mode the
+# severity guide warns about.

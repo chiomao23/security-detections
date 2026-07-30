@@ -1,0 +1,134 @@
+# Rule 5 of 6 — correlation.md Detection Opportunity #3
+#
+# Why this sequence is worth its own rule: --remote-debugging-port only takes effect
+# on a COLD START. If the victim already has Chrome open - which on a normal
+# workstation they almost always do - the attacker cannot just relaunch it with the
+# flag, because the new invocation hands off to the existing browser process and the
+# listener never opens. They must kill the running browser first.
+#
+# That constraint turns "terminate browser, then start browser with debug flag" into a
+# behavioural pattern that legitimate tooling has no reason to produce, and it raises
+# confidence well above either event alone. It also explains an otherwise odd artefact
+# an analyst might dismiss: the victim's browser mysteriously closing.
+#
+# Two documents: a base rule for the termination, then a temporal correlation that
+# pairs it with browser_remote_debugging_launch.yml (rule #1).
+
+title: Browser Process Termination Command (Correlation Base)
+id: e9193fd8-b4ac-4284-abe1-9be4415fa318
+status: experimental
+description: >
+    Selects commands that forcibly terminate a Chromium-based browser. Building block for the
+    kill-then-relaunch correlation rule below; not intended to alert on its own, since closing
+    a browser is entirely ordinary.
+references:
+    - https://attack.mitre.org/techniques/T1185/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.credential-access
+    - attack.t1539
+    - attack.t1185
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    # taskkill and the PowerShell equivalents. Sysmon EID 5 (process terminated) would
+    # also capture the outcome, but process_creation is used deliberately: it records WHO
+    # issued the kill and with what command line, which EID 5 does not.
+    selection_taskkill:
+        - Image|endswith: '\taskkill.exe'
+        - OriginalFileName: 'taskkill.exe'
+    selection_taskkill_target:
+        CommandLine|contains:
+            - 'chrome'
+            - 'msedge'
+            - 'brave'
+            - 'opera'
+            - 'vivaldi'
+    selection_powershell:
+        Image|endswith:
+            - '\powershell.exe'
+            - '\pwsh.exe'
+    selection_powershell_target:
+        CommandLine|contains:
+            - 'Stop-Process'
+            - 'kill '
+    condition: (selection_taskkill and selection_taskkill_target) or (selection_powershell and selection_powershell_target and selection_taskkill_target)
+fields:
+    - CommandLine
+    - ParentImage
+    - User
+level: informational
+falsepositives:
+    - Extremely common as a standalone event - users, updaters and scripts close browsers routinely. This is why the rule is informational and only meaningful inside the correlation below.
+---
+title: Browser Killed Then Relaunched With Remote Debugging Enabled
+id: f5af173b-0bd7-4032-9b0c-2cd1ccde9952
+status: experimental
+description: >
+    Detects a Chromium-based browser being forcibly terminated and then, within a short
+    window, restarted with a remote debugging flag by the same user on the same host. The
+    remote debugging flag is only honoured on a cold browser start, so an attacker targeting a
+    user who already has a browser open must first kill it. That makes this ordered pair a
+    strong indicator of deliberate session-hijacking preparation rather than incidental
+    developer activity, and it accounts for the victim-visible symptom of the browser closing
+    unexpectedly.
+references:
+    - https://attack.mitre.org/techniques/T1185/
+    - https://attack.mitre.org/techniques/T1539/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.credential-access
+    - attack.t1539
+    - attack.collection
+    - attack.t1185
+correlation:
+    # Ordered, because the reverse sequence (debug browser closed afterwards) is
+    # unremarkable cleanup rather than attack preparation.
+    type: temporal_ordered
+    rules:
+        - e9193fd8-b4ac-4284-abe1-9be4415fa318   # browser terminated
+        - 2014caa2-b097-4af9-b73c-06639c0421e5   # browser started with debug flag
+    group-by:
+        - Computer
+        - User
+    # 5m reflects hands-on-keyboard or scripted operation. Widening this materially
+    # starts capturing unrelated browser restarts across a working session and erodes
+    # the precision that makes the pairing worth alerting on.
+    timespan: 5m
+fields:
+    - CommandLine
+    - ParentImage
+    - ParentCommandLine
+    - User
+    - Computer
+falsepositives:
+    - >
+        A developer closing their browser and then starting a debug session by hand within
+        five minutes produces this exact sequence. This is the main realistic false positive.
+        Mitigation - allowlist known developer hosts or accounts rather than widening the
+        window.
+    - >
+        Automation frameworks that force-kill a stale browser before launching a controlled
+        instance (common in Selenium and Playwright test setup and teardown) reproduce the
+        pattern faithfully. Mitigation - allowlist the CI service account and the
+        automation-owned binary path.
+    - >
+        Browser updates or crash-recovery flows that restart the browser, in the narrow case
+        where a debug flag is already present in a persisted shortcut.
+level: high
+# Level justification against references/severity-guide.md:
+#   Impact if true positive - high, same session-material exposure as rule #1.
+#   Precision - better than rule #1 in isolation, because the kill-first step filters out
+#   the large population of automation that simply launches a fresh browser with a debug
+#   port and never needs to terminate anything.
+# 'high' rather than 'critical': the developer-by-hand case above is realistic, so false
+# positives are not near-zero.
+#
+# NOTE ON OVERLAP with browser_remote_debugging_launch.yml: rule #1 will also fire on the
+# second half of this sequence. That is intended, not redundant - #1 is the broad net, this
+# is the high-confidence subset. If alert volume is a concern, route this one to a higher
+# priority queue rather than suppressing #1, which is the rule that catches the cold-start
+# case where no kill was needed.

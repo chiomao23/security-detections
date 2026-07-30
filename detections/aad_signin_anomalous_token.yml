@@ -1,0 +1,108 @@
+# Rule 4 of 6 — correlation.md Detection Opportunity #4
+#
+# The original phrasing of this opportunity was "sign-in success with no interactive
+# credential entry and no MFA claim, from an IP with no prior history".
+#
+# That has to be narrowed to be usable, and the reason is worth recording: a
+# successful sign-in with no credential entry and no MFA challenge IS NORMAL SSO.
+# 'Previously satisfied' appears on an enormous share of legitimate sign-ins, and
+# AuthenticationRequirement singleFactorAuthentication is the expected value whenever
+# a session or PRT is reused. A rule built on those fields alone would fire on most
+# of the tenant's daily traffic while still missing nothing an attacker does
+# differently - it has no discriminating power at all.
+#
+# So this rule pins on Identity Protection's token-anomaly risk detections instead,
+# which exist specifically to flag tokens presented in a way inconsistent with how
+# they were issued. That is the actual discriminator.
+
+title: Azure AD Sign-In With Anomalous Token Risk Detection
+id: 245781f6-89f8-496f-968a-18c58b16cb07
+status: experimental
+description: >
+    Detects a successful Azure AD sign-in that Identity Protection flagged with a token
+    anomaly or unfamiliar-properties risk while satisfying only a single factor. This is the
+    cloud-side fingerprint of session cookie or refresh token replay - the token carries an
+    already-completed authentication, so the sign-in succeeds with no credential prompt and no
+    MFA challenge, and the only thing that looks wrong is the token's provenance rather than
+    the authentication itself. Conventional failed-logon alerting is blind to this pattern.
+references:
+    - https://attack.mitre.org/techniques/T1550/004/
+    - https://attack.mitre.org/techniques/T1539/
+    - https://learn.microsoft.com/entra/id-protection/concept-identity-protection-risks
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.defense-evasion
+    - attack.lateral-movement
+    - attack.t1550.004
+    - attack.initial-access
+    - attack.t1078.004
+logsource:
+    product: azure
+    service: signinlogs
+detection:
+    selection_success:
+        ResultType: 0
+    # anomalousToken and tokenIssuerAnomaly are the two Identity Protection detections
+    # built for replayed/forged tokens. unfamiliarFeatures is broader and is what fires
+    # when the token appears from an unrecognised location or device.
+    # Both V1 and V2 field names are matched because which one is populated depends on
+    # the export path.
+    selection_risk:
+        - RiskEventTypes|contains:
+            - 'anomalousToken'
+            - 'tokenIssuerAnomaly'
+            - 'unfamiliarFeatures'
+        - RiskEventTypesV2|contains:
+            - 'anomalousToken'
+            - 'tokenIssuerAnomaly'
+            - 'unfamiliarFeatures'
+    # Retained as a corroborating condition rather than a primary one. On its own this is
+    # ordinary SSO, as explained in the header - it only carries meaning next to a risk
+    # signal.
+    selection_singlefactor:
+        AuthenticationRequirement: 'singleFactorAuthentication'
+    condition: selection_success and selection_risk and selection_singlefactor
+fields:
+    - UserPrincipalName
+    - IPAddress
+    - SessionId
+    - LocationDetails
+    - UserAgent
+    - AppDisplayName
+    - AuthenticationRequirement
+    - AuthenticationDetails
+    - RiskEventTypes
+    - RiskLevelDuringSignIn
+    - DeviceDetail
+falsepositives:
+    - >
+        unfamiliarFeatures fires legitimately on genuine travel, a new device, or a first
+        sign-in from a new network, and it is by far the loosest of the three matched risk
+        types. Mitigation - if volume is high, drop unfamiliarFeatures and keep only
+        anomalousToken and tokenIssuerAnomaly, which are much more specific to replay.
+    - >
+        VPN, corporate proxies and browser-isolation products can present a token from an
+        address unrelated to the issuing location, which reads as a token anomaly.
+        Mitigation - allowlist the egress ranges of those services.
+    - >
+        Legacy line-of-business applications and CI/CD service accounts using non-modern auth
+        flows can appear as single-factor with unusual properties. Mitigation - maintain an
+        allowlist of known legacy app IDs and service principals, per
+        references/false-positive-patterns.md.
+    - >
+        Identity Protection risk detections are themselves probabilistic and are periodically
+        re-evaluated and dismissed. A hit reflects risk at sign-in time, which may later be
+        downgraded.
+level: high
+# Level justification against references/severity-guide.md:
+#   Impact if true positive - high. An adversary holding a valid token operating as the user.
+#   Precision - good once unfamiliarFeatures is dropped; anomalousToken and
+#   tokenIssuerAnomaly are narrow, purpose-built detections rather than heuristics.
+# Not 'critical' because Identity Protection risk is probabilistic and travel/VPN cases are
+# realistic, so false positives are not near-zero.
+#
+# DEPLOYMENT NOTE: this rule requires Entra ID P2 for the risk-detection fields to be
+# populated. Under P1 or a free tier, RiskEventTypes will be empty and the rule will never
+# fire - a silent failure. If P2 is not available, aad_session_token_replay.yml is the
+# fallback, since it derives the signal from sign-in metadata alone.

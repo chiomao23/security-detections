@@ -1,0 +1,130 @@
+# Rule 6 of 6 — correlation.md Detection Opportunity #6
+#
+# Covers the post-access reconnaissance: the 14:52:00 event in the 2025-03-01
+# incident, where the attacker enumerated Azure AD users and groups.
+#
+# This is the last rule in the chain by design. It fires after the compromise has
+# already succeeded, so it is a containment-window detection rather than a preventive
+# one - but it is also the step where an attacker who stole a token most reliably
+# reveals themselves, because reconnaissance is the one thing they must do and the
+# legitimate user has no reason to.
+#
+# Two documents: a base rule selecting directory-read requests, then a volume
+# correlation. Enumeration is defined by RATE, not by any single request - reading one
+# user object is unremarkable, reading five hundred in a minute is not.
+
+title: Microsoft Graph Directory Object Read (Correlation Base)
+id: d8e15a26-aaa8-410e-9b90-a307d1e310b1
+status: experimental
+description: >
+    Selects Microsoft Graph requests that read directory user or group objects. Building block
+    for the bulk-enumeration correlation rule below; not intended to alert on its own.
+references:
+    - https://attack.mitre.org/techniques/T1087/004/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.discovery
+    - attack.t1087.004
+    - attack.t1069.003
+logsource:
+    product: azure
+    service: graphactivitylogs
+detection:
+    selection_uri:
+        RequestUri|contains:
+            - '/users'
+            - '/groups'
+            - '/directoryObjects'
+            - '/servicePrincipals'
+    selection_read:
+        RequestMethod: 'GET'
+    # 200 only - excluding the permission-denied noise of an unprivileged account
+    # blindly probing endpoints, which is a different detection.
+    selection_success:
+        ResponseStatusCode: 200
+    condition: selection_uri and selection_read and selection_success
+fields:
+    - UserId
+    - AppId
+    - RequestUri
+    - IPAddress
+    - UserAgent
+level: informational
+falsepositives:
+    - Routine and constant - every directory-aware application reads these endpoints. Only meaningful as volume, per the correlation below.
+---
+title: Bulk Azure AD Directory Enumeration Via Microsoft Graph
+id: 406a0dc7-85f2-4d7d-9da6-4e3a3417e9b4
+status: experimental
+description: >
+    Detects a high volume of successful Microsoft Graph directory read requests from a single
+    identity in a short window, consistent with an adversary enumerating users, groups and
+    service principals after obtaining access. Directory enumeration is a near-universal step
+    following account compromise, because the attacker needs to map the tenant before choosing
+    a target - and unlike the sign-in itself, it is behaviour the legitimate user has no
+    reason to produce.
+references:
+    - https://attack.mitre.org/techniques/T1087/004/
+    - https://attack.mitre.org/techniques/T1069/003/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.discovery
+    - attack.t1087.004
+    - attack.t1069.003
+correlation:
+    type: event_count
+    rules:
+        - d8e15a26-aaa8-410e-9b90-a307d1e310b1
+    # Grouped by the acting identity rather than by IP, so the detection survives an
+    # attacker rotating source addresses mid-enumeration.
+    group-by:
+        - UserId
+    timespan: 5m
+    condition:
+        gte: 200
+fields:
+    - UserId
+    - AppId
+    - RequestUri
+    - IPAddress
+    - UserAgent
+    - ResponseStatusCode
+falsepositives:
+    - >
+        Legitimate administrative and directory-sync tooling is the dominant false positive -
+        HR-driven provisioning, Entra Connect, identity governance products, ITSM integrations
+        and SIEM enrichment jobs all read directory objects in bulk on a schedule.
+        Mitigation - allowlist the AppId of known integrations rather than the user, and treat
+        an unexpected AppId as the interesting signal.
+    - >
+        Administrators using Graph Explorer, the Microsoft Graph PowerShell SDK or a bulk
+        reporting script legitimately generate hundreds of reads in a burst. Mitigation -
+        scope the rule to accounts holding no administrative role, which is where this
+        behaviour is genuinely anomalous.
+    - >
+        Paged responses inflate request counts substantially - a single logical
+        'list all users' call against a large tenant becomes many HTTP GETs at the default
+        page size. The 200-request threshold must be calibrated against the tenant's own
+        baseline, or a routine query will trip it.
+    - >
+        Teams, Outlook and other first-party clients perform people-picker and presence
+        lookups against /users continuously during normal use. Mitigation - exclude
+        first-party AppIds.
+level: medium
+# Level justification against references/severity-guide.md:
+#   Impact if true positive - moderate. Enumeration is reconnaissance; it confirms an
+#   intruder is oriented but is not itself damaging, and no data is taken.
+#   Precision - low without tuning. Legitimate bulk directory reads are everywhere, and the
+#   threshold is tenant-specific.
+# 'medium' per the guide's high-impact/low-precision guidance, and honestly closer to 'low'
+# until the AppId allowlist and a baselined threshold are in place. Its real value is as
+# corroboration alongside a session-replay alert rather than as a standalone page - a hit on
+# this plus a hit on aad_session_token_replay.yml for the same identity is a much stronger
+# statement than either alone.
+#
+# THRESHOLD IS A PLACEHOLDER: 200 requests in 5 minutes is a starting guess, not a
+# calibrated value. Run the base rule alone against 30 days of history, look at the
+# per-identity distribution, and set the threshold above the 99th percentile of
+# non-administrative accounts before enabling the correlation.

@@ -1,0 +1,136 @@
+# PRIORITY 2 of 6 — correlation.md Detection Opportunity #5
+#
+# This is the rule that catches the attack class when rule #1 is evaded, because it
+# fires on the *use* of the stolen token rather than on the theft. It is also the
+# only check that would have PROVEN replay in the 2025-03-01 incident instead of
+# leaving the endpoint->cloud link inferential (see correlation.md Join Keys).
+#
+# IMPORTANT CORRECTION to the recommendation in correlation.md:
+# I originally framed this as "same SessionId from two distinct source IPs". That is
+# the right signal but the wrong threshold - Azure AD sessions legitimately survive a
+# network change, so a laptop moving from office wifi to a phone hotspot, or a VPN
+# reconnect, produces the same SessionId on two different IPs routinely. Counting
+# distinct IPs would bury the analyst.
+# This rule counts distinct AUTONOMOUS SYSTEMS instead, which tolerates DHCP churn
+# and CGNAT within one network while still flagging a session that appears from two
+# genuinely unrelated networks. Even that has a real false positive - see below.
+#
+# This file contains two documents: a base rule that selects sign-ins, and the
+# correlation rule that does the actual detection. Both must be deployed together.
+
+title: Azure AD Successful Sign-In (Correlation Base)
+id: 9eb7e428-28be-46da-b084-109578ea66c2
+status: experimental
+description: >
+    Selects successful Azure AD / Entra ID sign-ins. This is a building block for the
+    session-replay correlation rule below and is not intended to alert on its own.
+references:
+    - https://attack.mitre.org/techniques/T1550/004/
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.defense-evasion
+    - attack.lateral-movement
+    - attack.t1550.004
+logsource:
+    product: azure
+    service: signinlogs
+detection:
+    selection:
+        ResultType: 0
+    condition: selection
+falsepositives:
+    - Not applicable - this rule selects all successful sign-ins by design.
+level: informational
+---
+title: Azure AD Session Token Replayed From Unrelated Networks
+id: e42f1db3-0c36-49c7-ae6d-07aff65a00b7
+status: experimental
+description: >
+    Detects a single Azure AD session identifier being used from two or more unrelated
+    autonomous systems within a short window, which indicates the underlying session token
+    is in more than one party's hands. This is the signature of session cookie or refresh
+    token theft and replay. The critical property of this attack is that the replayed token
+    represents an already-completed authentication, so the resulting sign-in shows success
+    with no credential prompt and no MFA challenge - MFA is not defeated, it is bypassed by
+    arriving after it. That makes conventional failed-logon and impossible-password alerting
+    blind to the intrusion, and makes session-identifier reuse the highest-fidelity signal
+    available.
+references:
+    - https://attack.mitre.org/techniques/T1550/004/
+    - https://attack.mitre.org/techniques/T1539/
+    - https://learn.microsoft.com/entra/id-protection/concept-identity-protection-risks
+author: Chioma
+date: 2026-07-30
+tags:
+    - attack.defense-evasion
+    - attack.lateral-movement
+    - attack.t1550.004
+correlation:
+    type: value_count
+    rules:
+        - 9eb7e428-28be-46da-b084-109578ea66c2
+    # Grouping on both fields matters: SessionId alone risks collisions across tenants
+    # or truncation in some export paths, and pairing it with the user keeps each alert
+    # scoped to one identity so it is directly actionable.
+    group-by:
+        - SessionId
+        - UserPrincipalName
+    # 1h is a deliberate compromise. Shorter windows (15m) raise precision but miss the
+    # patient attacker who stages cookies before use - in the 2025-03-01 incident the gap
+    # between exfiltration and replay was 9m38s, well inside either window.
+    timespan: 1h
+    condition:
+        field: AutonomousSystemNumber
+        gte: 2
+fields:
+    - UserPrincipalName
+    - SessionId
+    - IPAddress
+    - AutonomousSystemNumber
+    - LocationDetails
+    - UserAgent
+    - AppDisplayName
+    - AuthenticationRequirement
+    - RiskEventTypes
+falsepositives:
+    - >
+        THE DOMINANT FALSE POSITIVE - mobile clients roaming between a cellular carrier and
+        wifi keep the same session across two different autonomous systems. This is normal,
+        frequent, and will be the bulk of hits on any fleet with phones or tablets.
+        Mitigation - exclude known mobile carrier ASNs for your user population, or restrict
+        the rule to desktop user agents, or raise the threshold on country rather than ASN
+        (see tuning note below).
+    - >
+        VPN connect and disconnect moves a live session between the corporate egress ASN and
+        the user's home ISP. Mitigation - allowlist your VPN concentrator ASNs.
+    - >
+        Split-tunnel configurations and multi-region corporate egress can place one session on
+        two corporate ASNs simultaneously. Mitigation - treat your own ASNs as one logical
+        group.
+    - >
+        Cloud-hosted virtual desktops or browser-isolation products may relay traffic through
+        an ASN unrelated to the user's client.
+level: high
+# Level justification against references/severity-guide.md:
+#   Impact if true positive - high. It means an active adversary is operating inside a valid
+#   authenticated session as the user, with MFA already satisfied.
+#   Precision - moderate as written, and honestly limited by the mobile-roaming false
+#   positive above. Not rated 'critical' for exactly that reason: critical is reserved for
+#   near-zero-FP detections, and this is not one until the carrier ASN exclusions are in.
+# TUNING PATH to raise precision toward critical-worthy:
+#   1. Swap the counted field to LocationDetails.countryOrRegion - a session appearing from
+#      two countries in an hour is far harder to explain benignly than two ASNs.
+#   2. Or require a corroborating risk signal by joining to Identity Protection
+#      (RiskEventTypes containing 'anomalousToken') - see aad_signin_anomalous_token.yml.
+#   3. Or add a user-agent mismatch condition - the same session presenting two different
+#      OS families is close to unexplainable, and the cloud-analyst spec calls this out
+#      specifically as an anomaly class.
+#
+# BACKEND FIELD MAPPING CAVEAT - verify before deploying:
+#   Field names differ by export path. Microsoft Sentinel's SigninLogs table uses
+#   AutonomousSystemNumber and, depending on ingestion, exposes the session identifier as
+#   SessionId; the Graph beta signIn resource uses autonomousSystemNumber and
+#   sessionId / correlationId. Confirm the session field your pipeline actually populates -
+#   if SessionId is empty in your data this rule silently never fires, which is the worst
+#   possible failure mode for a detection.
